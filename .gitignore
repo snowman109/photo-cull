@@ -1,0 +1,11 @@
+# 构建产物
+.build/
+dist/
+
+# 本地导出测试产物（大体积 RAW，不入仓库）
+export-test/
+
+# 系统/编辑器
+.DS_Store
+*.swp
+*~
