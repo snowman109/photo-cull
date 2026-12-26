@@ -52,28 +52,14 @@ public enum LabelColor: String, Codable, CaseIterable, Identifiable, Equatable, 
         }
     }
 
-    /// 写入 XMP 的英文值
+    /// 写入 XMP 的英文值（rawValue 即小写英文名）
     public var xmpValue: String? {
-        switch self {
-        case .none: return nil
-        case .red: return "Red"
-        case .yellow: return "Yellow"
-        case .green: return "Green"
-        case .blue: return "Blue"
-        case .purple: return "Purple"
-        }
+        self == .none ? nil : rawValue.capitalized
     }
 
     public static func fromXMP(_ s: String?) -> LabelColor {
         guard let s = s else { return .none }
-        switch s.lowercased() {
-        case "red": return .red
-        case "yellow": return .yellow
-        case "green": return .green
-        case "blue": return .blue
-        case "purple": return .purple
-        default: return .none
-        }
+        return LabelColor(rawValue: s.lowercased()) ?? .none
     }
 }
 
@@ -81,7 +67,8 @@ public enum LabelColor: String, Codable, CaseIterable, Identifiable, Equatable, 
 public struct PhotoItem: Identifiable, Codable, Equatable, Sendable {
     public var id: String { path }
     public var path: String
-    public var fileName: String
+    /// 派生自 path，避免存储字段与路径漂移
+    public var fileName: String { (path as NSString).lastPathComponent }
     public var folder: String
     public var date: Date
     public var width: Int
@@ -92,13 +79,17 @@ public struct PhotoItem: Identifiable, Codable, Equatable, Sendable {
     public var stars: Int = 0
     public var label: LabelColor = .none
 
+    /// 照片状态对应的 XMP rating（拒绝 = -1；无星 = 不写）——单一归属
+    public var xmpRating: Int? {
+        flag == .reject ? -1 : (stars > 0 ? stars : nil)
+    }
+
     public init(
-        path: String, fileName: String, folder: String, date: Date,
+        path: String, folder: String, date: Date,
         width: Int, height: Int, fileSize: Int64, mtime: Date,
         flag: Flag = .none, stars: Int = 0, label: LabelColor = .none
     ) {
         self.path = path
-        self.fileName = fileName
         self.folder = folder
         self.date = date
         self.width = width

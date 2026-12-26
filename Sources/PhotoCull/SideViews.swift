@@ -119,7 +119,7 @@ struct SidebarView: View {
     }
 
     private func count(of folder: String) -> Int {
-        store.photos.filter { $0.folder == folder }.count
+        store.folderCounts[folder] ?? 0
     }
 }
 
@@ -131,9 +131,7 @@ struct ToolbarView: View {
     var body: some View {
         HStack(spacing: 10) {
             Button {
-                openFolderPanel { urls in
-                    store.addFolders(urls: urls)
-                }
+                store.promptAddFolders()
             } label: {
                 Label("添加文件夹", systemImage: "folder.badge.plus")
             }
@@ -205,17 +203,6 @@ struct ToolbarView: View {
         .padding(.vertical, 7)
     }
 
-    private func openFolderPanel(onPick: @escaping ([URL]) -> Void) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        panel.message = "选择一个或多个照片文件夹（支持 RAW 与 JPEG 等）"
-        panel.prompt = "添加"
-        if panel.runModal() == .OK {
-            onPick(panel.urls)
-        }
-    }
 }
 
 // MARK: - 状态栏
@@ -423,14 +410,7 @@ struct ToastView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .onChange(of: store.toast) { _, newValue in
-            if newValue != nil {
-                Task {
-                    try? await Task.sleep(for: .seconds(2.6))
-                    store.toast = nil
-                }
-            }
-        }
+        .autoDismiss($store.toast, after: 2.6)
         .animation(.easeOut(duration: 0.2), value: store.toast)
     }
 }

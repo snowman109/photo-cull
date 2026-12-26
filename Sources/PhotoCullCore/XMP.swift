@@ -8,12 +8,6 @@ public struct XmpData {
     /// 色标英文名："Red" 等；nil = 未写入
     public var label: String?
     public var hasXmp: Bool = false
-
-    public init(rating: Int? = nil, label: String? = nil, hasXmp: Bool = false) {
-        self.rating = rating
-        self.label = label
-        self.hasXmp = hasXmp
-    }
 }
 
 public enum XMPError: LocalizedError {
@@ -36,11 +30,11 @@ public enum XMPError: LocalizedError {
 /// - RAW / HEIC / TIFF / PNG 等 → 旁挂 `<文件名>.xmp`（Lightroom 对 RAW 的标准做法）
 /// - JPEG → 无损内嵌 XMP APP1 段（Lightroom 对 JPEG 的标准做法），失败自动回退旁挂
 public enum XMP {
-    public static let xmpNamespace = "http://ns.adobe.com/xap/1.0/"
+    static let xmpNamespace = "http://ns.adobe.com/xap/1.0/"
     private static let rdfNamespace = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
     private static let xmpApp1Signature = "http://ns.adobe.com/xap/1.0/\u{0}"
 
-    public static func isJpeg(_ url: URL) -> Bool {
+    static func isJpeg(_ url: URL) -> Bool {
         ["jpg", "jpeg"].contains(url.pathExtension.lowercased())
     }
 
@@ -115,10 +109,27 @@ public enum XMP {
         guard let d = xml.data(using: .utf8) else { throw XMPError.malformedSidecar }
         try d.write(to: su, options: .atomic)
         // 迁移：本应用旧版写出的扩展标准旁挂，合并进基础标准后删除（不动其他应用的）
+        deleteLegacyIfOurs(for: url)
+    }
+
+    /// 本应用旧版（扩展标准）旁挂 → 基础标准：缺失时就地迁移；策略单一归属
+    public static func migrateLegacySidecar(for url: URL) {
         let legacy = legacySidecarURL(for: url)
-        if legacy != su, FileManager.default.fileExists(atPath: legacy.path),
-           let ld = try? Data(contentsOf: legacy),
-           String(decoding: ld, as: UTF8.self).contains("PhotoCull") {
+        guard !FileManager.default.fileExists(atPath: sidecarURL(for: url).path),
+              legacyOwnedByUs(legacy) else { return }
+        let old = parseXmp(String(decoding: (try? Data(contentsOf: legacy)) ?? Data(), as: UTF8.self))
+        try? writeSidecarXmp(for: url, rating: old.rating, label: old.label)
+    }
+
+    private static func legacyOwnedByUs(_ url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let d = try? Data(contentsOf: url) else { return false }
+        return String(decoding: d, as: UTF8.self).contains("PhotoCull")
+    }
+
+    private static func deleteLegacyIfOurs(for url: URL) {
+        let legacy = legacySidecarURL(for: url)
+        if legacy != sidecarURL(for: url), legacyOwnedByUs(legacy) {
             try? FileManager.default.removeItem(at: legacy)
         }
     }
@@ -127,9 +138,11 @@ public enum XMP {
 
     public static func readEmbeddedXmp(fromJpeg url: URL) -> XmpData {
         guard let data = try? Data(contentsOf: url),
-              let (_, payload) = findXmpApp1(in: data)
+              let (start, end) = findXmpApp1Segment(in: data)
         else { return XmpData() }
-        var result = parseXmp(String(decoding: payload, as: UTF8.self))
+        let payloadStart = start + 4 + xmpApp1Signature.utf8.count
+        guard payloadStart <= end else { return XmpData() }
+        var result = parseXmp(String(decoding: data.subdata(in: payloadStart..<end), as: UTF8.self))
         result.hasXmp = true
         return result
     }
@@ -159,34 +172,7 @@ public enum XMP {
 
     // MARK: - JPEG 段解析
 
-    /// 返回 XMP APP1 段在数据中的 (起始偏移, 载荷)
-    private static func findXmpApp1(in data: Data) -> (start: Int, payload: Data)? {
-        var i = 2
-        let sig = Data(xmpApp1Signature.utf8)
-        while i + 4 <= data.count {
-            guard data[i] == 0xFF else { return nil }
-            let marker = data[i + 1]
-            if marker == 0xDA || marker == 0xD9 { return nil } // SOS / EOI
-            if (marker & 0xF0) == 0xE0 {
-                let len = Int(UInt16(data[i + 2]) << 8 | UInt16(data[i + 3]))
-                let payloadStart = i + 4
-                let payloadEnd = payloadStart + (len - 2)
-                guard payloadEnd <= data.count else { return nil }
-                if marker == 0xE1 {
-                    let end = min(payloadStart + sig.count, data.count)
-                    if data.subdata(in: payloadStart..<end).starts(with: sig) {
-                        let xmpData = data.subdata(in: (payloadStart + sig.count)..<payloadEnd)
-                        return (i, xmpData)
-                    }
-                }
-                i = payloadEnd
-            } else {
-                return nil
-            }
-        }
-        return nil
-    }
-
+    /// 返回 XMP APP1 段在数据中的范围 (起始偏移, 结束偏移)；载荷由调用方切片
     private static func findXmpApp1Segment(in data: Data) -> (start: Int, end: Int)? {
         var i = 2
         let sig = Data(xmpApp1Signature.utf8)
@@ -246,7 +232,7 @@ public enum XMP {
 
     // MARK: - XMP XML 解析与合并
 
-    public static func parseXmp(_ xml: String) -> XmpData {
+    static func parseXmp(_ xml: String) -> XmpData {
         var d = XmpData()
         guard let doc = try? XMLDocument(xmlString: xml) else { return d }
         d.hasXmp = true
@@ -261,7 +247,7 @@ public enum XMP {
     }
 
     /// 新建或合并到已有 XMP 文本，只改 Rating/Label，其余原样保留
-    public static func buildMergedXmp(existingXML: String?, rating: Int?, label: String?) throws -> String {
+    static func buildMergedXmp(existingXML: String?, rating: Int?, label: String?) throws -> String {
         guard let existing = existingXML else {
             return buildXmpString(rating: rating, label: label)
         }
@@ -302,7 +288,7 @@ public enum XMP {
         """
     }
 
-    public static func escape(_ s: String) -> String {
+    static func escape(_ s: String) -> String {
         s.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")

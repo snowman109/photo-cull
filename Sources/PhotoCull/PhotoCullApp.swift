@@ -23,17 +23,8 @@ struct PhotoCullApp: App {
             }
 
             CommandMenu("选片") {
-                Button("添加文件夹…") {
-                    let panel = NSOpenPanel()
-                    panel.canChooseFiles = false
-                    panel.canChooseDirectories = true
-                    panel.allowsMultipleSelection = true
-                    panel.message = "选择一个或多个照片文件夹"
-                    if panel.runModal() == .OK {
-                        store.addFolders(urls: panel.urls)
-                    }
-                }
-                .keyboardShortcut("o", modifiers: .command)
+                Button("添加文件夹…") { store.promptAddFolders() }
+                    .keyboardShortcut("o", modifiers: .command)
 
                 Divider()
 

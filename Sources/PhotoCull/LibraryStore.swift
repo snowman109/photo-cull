@@ -56,7 +56,10 @@ final class LibraryStore: ObservableObject {
         didSet { UserDefaults.standard.set(folders, forKey: Keys.folders) }
     }
     @Published var photos: [PhotoItem] = [] {
-        didSet { rebuildFiltered() }
+        didSet {
+            indexByPath = Dictionary(uniqueKeysWithValues: photos.enumerated().map { ($1.path, $0) })
+            rebuildFiltered()
+        }
     }
     @Published var selectedFolder: String? {
         didSet { rebuildFiltered() }
@@ -104,10 +107,13 @@ final class LibraryStore: ObservableObject {
     @Published var chromeHidden = false
     /// 网格当前列数（由 GridView 几何尺寸写入，供 ↑/↓ 整行移动）
     var gridColumns: Int = 8
-    /// 网格可见时最后一次的选中项：回网格时若单张里换过照片才居中定位，否则保留原滚动位置
-    var gridLastSelection: String?
     /// 选框缩放自行设置 pan 时，跳过光标锚点补偿
     var suppressZoomAnchor = false
+    /// path → 下标索引：按键/选中查找 O(1)，photos 变化时重建一次
+    private var indexByPath: [String: Int] = [:]
+    private var filteredIndexByPath: [String: Int] = [:]
+    /// 每文件夹计数：侧栏不再每次求值全量 filter
+    @Published private(set) var folderCounts: [String: Int] = [:]
     /// 缓存的筛选/排序结果：只在数据或筛选条件变化时重算一次，
     /// 而不是每次视图求值/每次按键都全量 filter+sort
     @Published private(set) var filteredPhotos: [PhotoItem] = []
@@ -140,17 +146,24 @@ final class LibraryStore: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.saveTask?.cancel()
-                if let d = try? JSONEncoder().encode(self.photos) {
-                    try? d.write(to: self.dbURL, options: .atomic)
-                }
+                Self.persist(self.photos, to: self.dbURL)
             }
         }
-        loadDB()
         if let fs = UserDefaults.standard.stringArray(forKey: Keys.folders) {
             folders = fs
         }
-        if !folders.isEmpty {
-            Task { await rescan() }
+        // 库解码放后台，避免大 JSON 阻塞首帧；解码完再扫描（扫描依赖旧记录保旗标）
+        Task { [weak self] in
+            await self?.loadDB()
+            guard let self, !self.folders.isEmpty else { return }
+            await self.rescan()
+        }
+    }
+
+    /// 序列化+原子写：退出同步路径与后台 flush 共用
+    nonisolated private static func persist(_ items: [PhotoItem], to url: URL) {
+        if let d = try? JSONEncoder().encode(items) {
+            try? d.write(to: url, options: .atomic)
         }
     }
 
@@ -197,21 +210,18 @@ final class LibraryStore: ObservableObject {
         case .nameDesc: arr.sort { $0.fileName.localizedStandardCompare($1.fileName) == .orderedDescending }
         }
         filteredPhotos = arr
+        filteredIndexByPath = Dictionary(uniqueKeysWithValues: arr.enumerated().map { ($1.path, $0) })
         var picks = 0, rejects = 0, rated = 0
+        var fc: [String: Int] = [:]
         for p in photos {
             if p.flag == .pick { picks += 1 }
             if p.flag == .reject { rejects += 1 }
             if p.stars > 0 { rated += 1 }
+            fc[p.folder, default: 0] += 1
         }
         counts = (photos.count, picks, rejects, rated)
-        // 多选只保留当前筛选内可见的；收敛到 ≤1 张时退回单选
-        if !multiSelection.isEmpty {
-            multiSelection.formIntersection(Set(arr.map { $0.path }))
-            if multiSelection.count <= 1 {
-                if let one = multiSelection.first { selection = one }
-                multiSelection = []
-            }
-        }
+        folderCounts = fc
+        normalizeMultiSelection(visible: Set(arr.map { $0.path }))
         if let sel = selection, !arr.contains(where: { $0.path == sel }) {
             selection = arr.first?.path
         }
@@ -260,14 +270,10 @@ final class LibraryStore: ObservableObject {
             var set = multiSelection
             if set.isEmpty, let s = selection { set = [s] }
             if set.contains(path) { set.remove(path) } else { set.insert(path) }
-            if set.count <= 1 {
-                multiSelection = []
-                selection = set.first ?? path
-            } else {
-                multiSelection = set
-                selection = path
-            }
+            multiSelection = set
+            selection = path
             selectionAnchor = selection
+            normalizeMultiSelection(visible: Set(filteredPhotos.map { $0.path }))
             return
         }
         multiSelection = []
@@ -287,6 +293,16 @@ final class LibraryStore: ObservableObject {
         multiSelection = []
     }
 
+    /// 多选不变量单一归属：只保留可见项；≤1 张收敛回单选
+    private func normalizeMultiSelection(visible: Set<String>) {
+        guard !multiSelection.isEmpty else { return }
+        multiSelection.formIntersection(visible)
+        if multiSelection.count <= 1 {
+            if let one = multiSelection.first { selection = one }
+            multiSelection = []
+        }
+    }
+
     func openSingle(_ path: String) {
         selection = path
         selectionAnchor = path
@@ -296,8 +312,8 @@ final class LibraryStore: ObservableObject {
     }
 
     var currentItem: PhotoItem? {
-        guard let sel = selection else { return nil }
-        return filteredPhotos.first { $0.path == sel }
+        guard let sel = selection, let idx = filteredIndexByPath[sel] else { return nil }
+        return filteredPhotos[idx]
     }
 
     // MARK: - 文件夹
@@ -337,9 +353,9 @@ final class LibraryStore: ObservableObject {
         let oldByPath = Dictionary(uniqueKeysWithValues: photos.map { ($0.path, $0) })
 
         let work = Task.detached(priority: .userInitiated) { () -> [PhotoItem] in
-            var out: [PhotoItem] = []
             let fm = FileManager.default
             let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
+            var urls: [(URL, String)] = []
             for folder in folderList {
                 let opts: FileManager.DirectoryEnumerationOptions =
                     includeSub ? [.skipsHiddenFiles] : [.skipsSubdirectoryDescendants, .skipsHiddenFiles]
@@ -350,55 +366,61 @@ final class LibraryStore: ObservableObject {
                     guard PhotoMetadata.isSupported(url) else { continue }
                     let rv = try? url.resourceValues(forKeys: Set(keys))
                     guard rv?.isRegularFile == true else { continue }
-                    let mtime = rv?.contentModificationDate ?? .distantPast
-                    let size = Int64(rv?.fileSize ?? 0)
-                    let path = url.path
-                    var item: PhotoItem
-                    if let old = oldByPath[path],
-                       abs(old.mtime.timeIntervalSince(mtime)) < 0.5 && old.fileSize == size {
-                        item = old
-                    } else {
-                        let info = PhotoMetadata.readInfo(for: url)
-                        item = PhotoItem(
-                            path: path,
-                            fileName: url.lastPathComponent,
-                            folder: folder,
-                            date: info.date ?? mtime,
-                            width: info.width,
-                            height: info.height,
-                            fileSize: size,
-                            mtime: mtime
-                        )
-                        // 读入已有的 Lightroom 评分/色标
-                        let x = XMP.readMetadata(from: url)
-                        if let old = oldByPath[path] {
-                            // 旗标是应用本地状态（XMP 不存 pick）：重扫保留旧旗标，
-                            // 避免写 XMP 改动 mtime 后重扫把"已选"弄丢
-                            item.flag = old.flag
-                        } else if x.rating == -1 {
-                            item.flag = .reject
-                        }
-                        if let r = x.rating, (1...5).contains(r) {
-                            item.stars = r
-                        }
-                        item.label = LabelColor.fromXMP(x.label)
-                    }
-                    // 旧版写出的扩展标准旁挂 → 扫描时迁移为基础标准（LR 导入即读）
-                    let legacy = XMP.legacySidecarURL(for: url)
-                    if !fm.fileExists(atPath: XMP.sidecarURL(for: url).path),
-                       fm.fileExists(atPath: legacy.path),
-                       let ld = try? String(contentsOf: legacy, encoding: .utf8),
-                       ld.contains("PhotoCull") {
-                        try? XMP.writeSidecarXmp(
-                            for: url,
-                            rating: item.flag == .reject ? -1 : (item.stars > 0 ? item.stars : nil),
-                            label: item.label.xmpValue
-                        )
-                    }
-                    out.append(item)
+                    urls.append((url, folder))
                 }
             }
-            return out
+            // 元数据读取有界并行（6 worker）；顺序无关，排序统一在后
+            return await withTaskGroup(of: [PhotoItem].self, returning: [PhotoItem].self) { group in
+                let chunk = max(1, (urls.count + 5) / 6)
+                for start in stride(from: 0, to: urls.count, by: chunk) {
+                    let slice = Array(urls[start..<min(start + chunk, urls.count)])
+                    group.addTask {
+                        var local: [PhotoItem] = []
+                        for (url, folder) in slice {
+                            let rv = try? url.resourceValues(forKeys: Set(keys))
+                            let mtime = rv?.contentModificationDate ?? .distantPast
+                            let size = Int64(rv?.fileSize ?? 0)
+                            let path = url.path
+                            var item: PhotoItem
+                            if let old = oldByPath[path],
+                               abs(old.mtime.timeIntervalSince(mtime)) < 0.5 && old.fileSize == size {
+                                item = old
+                            } else {
+                                let info = PhotoMetadata.readInfo(for: url)
+                                item = PhotoItem(
+                                    path: path,
+                                    folder: folder,
+                                    date: info.date ?? mtime,
+                                    width: info.width,
+                                    height: info.height,
+                                    fileSize: size,
+                                    mtime: mtime
+                                )
+                                // 读入已有的 Lightroom 评分/色标
+                                let x = XMP.readMetadata(from: url)
+                                if let old = oldByPath[path] {
+                                    // 旗标是应用本地状态（XMP 不存 pick）：重扫保留旧旗标，
+                                    // 避免写 XMP 改动 mtime 后重扫把"已选"弄丢
+                                    item.flag = old.flag
+                                } else if x.rating == -1 {
+                                    item.flag = .reject
+                                }
+                                if let r = x.rating, (1...5).contains(r) {
+                                    item.stars = r
+                                }
+                                item.label = LabelColor.fromXMP(x.label)
+                            }
+                            // 旧版扩展标准旁挂 → 基础标准（策略归 XMP 模块）
+                            XMP.migrateLegacySidecar(for: url)
+                            local.append(item)
+                        }
+                        return local
+                    }
+                }
+                var out: [PhotoItem] = []
+                for await part in group { out.append(contentsOf: part) }
+                return out
+            }
         }
         let result = await work.value
         photos = result
@@ -440,37 +462,38 @@ final class LibraryStore: ObservableObject {
         applyBatch(to: targets(for: item)) { $0.label = ($0.label == label) ? .none : label }
     }
 
-    /// 照片状态对应的 XMP rating（拒绝 = -1；无星 = 不写）
-    private static func xmpRating(_ p: PhotoItem) -> Int? {
-        p.flag == .reject ? -1 : (p.stars > 0 ? p.stars : nil)
-    }
-
     /// 批量应用：一步撤销、一次落盘；XMP 只写 rating/色标真正变化的文件
     /// （旗标 P/U 不改变 XMP 内容 → 不碰照片文件、不改 mtime）
     private func applyBatch(to items: [PhotoItem], _ mutate: (inout PhotoItem) -> Void) {
+        var copy = photos
         var changes: [(new: PhotoItem, old: PhotoItem)] = []
         for item in items {
-            guard let idx = index(of: item.path) else { continue }
-            let old = photos[idx]
+            guard let idx = indexByPath[item.path] else { continue }
+            let old = copy[idx]
             var new = old
             mutate(&new)
             guard new != old else { continue }
-            photos[idx] = new
+            copy[idx] = new
             changes.append((new, old))
         }
         guard !changes.isEmpty else { return }
+        photos = copy // 单次赋值：一次 rebuild、一次 publish（批量不再逐元素触发）
         undoStack.append(.metadata(changes: changes))
         if undoStack.count > 500 { undoStack.removeFirst(undoStack.count - 500) }
         saveDB()
+        for c in changes { writeXmpIfChanged(c.new, relativeTo: c.old, reportErrors: true) }
+    }
 
+    /// XMP 写入判断单一归属：rating/色标真正变化才入串行写队列
+    private func writeXmpIfChanged(_ item: PhotoItem, relativeTo other: PhotoItem, reportErrors: Bool) {
+        let rating = item.xmpRating
+        let label = item.label.xmpValue
+        guard rating != other.xmpRating || label != other.label.xmpValue else { return }
         let embed = embedJpegXmp
-        for c in changes {
-            let rating = Self.xmpRating(c.new)
-            let label = c.new.label.xmpValue
-            guard rating != Self.xmpRating(c.old) || label != c.old.label.xmpValue else { continue }
-            let url = URL(fileURLWithPath: c.new.path)
-            let name = c.new.fileName
-            xmpQueue.async {
+        let url = URL(fileURLWithPath: item.path)
+        let name = item.fileName
+        xmpQueue.async {
+            if reportErrors {
                 do {
                     try XMP.writeMetadata(to: url, rating: rating, label: label, embedJpeg: embed)
                 } catch {
@@ -478,6 +501,8 @@ final class LibraryStore: ObservableObject {
                         self.errorMessage = "写入 XMP 失败：\(name) — \(error.localizedDescription)"
                     }
                 }
+            } else {
+                try? XMP.writeMetadata(to: url, rating: rating, label: label, embedJpeg: embed)
             }
         }
     }
@@ -500,45 +525,59 @@ final class LibraryStore: ObservableObject {
 
     func trash(_ items: [PhotoItem]) {
         guard !items.isEmpty else { return }
-        var trashed: [(item: PhotoItem, trashURL: URL, sidecar: URL?)] = []
-        for item in items {
-            let url = URL(fileURLWithPath: item.path)
-            var result: NSURL?
-            do {
-                try FileManager.default.trashItem(at: url, resultingItemURL: &result)
-                guard let t = result as URL? else { continue }
-                // 旁挂 .xmp 随照片一起进废纸篓，不留孤儿
-                var sidecarTrash: URL?
-                if let sc = XMP.existingSidecarURL(for: url) {
-                    var sr: NSURL?
-                    try? FileManager.default.trashItem(at: sc, resultingItemURL: &sr)
-                    sidecarTrash = sr as URL?
+        // Finder IPC 可能很慢：文件操作放后台，完成后一次性更新模型
+        Task { @MainActor in
+            let trashed = await Task.detached(priority: .userInitiated) { () -> [(item: PhotoItem, trashURL: URL, sidecar: URL?)] in
+                var out: [(item: PhotoItem, trashURL: URL, sidecar: URL?)] = []
+                for item in items {
+                    let url = URL(fileURLWithPath: item.path)
+                    var result: NSURL?
+                    do {
+                        try FileManager.default.trashItem(at: url, resultingItemURL: &result)
+                        guard let t = result as URL? else { continue }
+                        // 旁挂 .xmp 随照片一起进废纸篓，不留孤儿
+                        var sidecarTrash: URL?
+                        if let sc = XMP.existingSidecarURL(for: url) {
+                            var sr: NSURL?
+                            try? FileManager.default.trashItem(at: sc, resultingItemURL: &sr)
+                            sidecarTrash = sr as URL?
+                        }
+                        out.append((item, t, sidecarTrash))
+                    } catch { continue }
                 }
-                trashed.append((item, t, sidecarTrash))
-            } catch {
-                errorMessage = "无法移入废纸篓：\(item.fileName) — \(error.localizedDescription)"
+                return out
+            }.value
+            if !trashed.isEmpty { undoStack.append(.trash(items: trashed)) }
+            removeFromList(trashed.map { $0.item })
+            if trashed.count < items.count {
+                errorMessage = "有 \(items.count - trashed.count) 张照片无法移入废纸篓"
             }
+            toast = "已移入废纸篓 \(trashed.count) 张（⌘Z 可撤销）"
         }
-        if !trashed.isEmpty { undoStack.append(.trash(items: trashed)) }
-        removeFromList(items)
-        toast = "已移入废纸篓 \(trashed.count) 张（⌘Z 可撤销）"
     }
 
     func hardDelete(_ items: [PhotoItem]) {
-        var deleted = 0
-        for item in items {
-            do {
-                try FileManager.default.removeItem(atPath: item.path)
-                if let sc = XMP.existingSidecarURL(for: URL(fileURLWithPath: item.path)) {
-                    try? FileManager.default.removeItem(at: sc)
+        guard !items.isEmpty else { return }
+        Task { @MainActor in
+            let deleted = await Task.detached(priority: .userInitiated) { () -> [PhotoItem] in
+                var out: [PhotoItem] = []
+                for item in items {
+                    do {
+                        try FileManager.default.removeItem(atPath: item.path)
+                        if let sc = XMP.existingSidecarURL(for: URL(fileURLWithPath: item.path)) {
+                            try? FileManager.default.removeItem(at: sc)
+                        }
+                        out.append(item)
+                    } catch { continue }
                 }
-                deleted += 1
-            } catch {
-                errorMessage = "删除失败：\(item.fileName) — \(error.localizedDescription)"
+                return out
+            }.value
+            removeFromList(deleted)
+            if deleted.count < items.count {
+                errorMessage = "有 \(items.count - deleted.count) 张照片删除失败"
             }
+            toast = "已永久删除 \(deleted.count) 张"
         }
-        removeFromList(items)
-        toast = "已永久删除 \(deleted) 张"
     }
 
     func deleteAllRejected() {
@@ -574,46 +613,55 @@ final class LibraryStore: ObservableObject {
     }
 
     /// 把当前筛选/排序结果复制到目标目录，带进度；重名自动加 _1/_2…
+    /// 命名/旁挂探测在后台一次算完；复制 4 并发，主线程只收进度
     func exportPicked(to destDir: URL) {
         let items = filteredPhotos
-        guard !items.isEmpty else {
-            toast = "当前筛选结果为空，没有可导出的照片"
-            return
-        }
+        guard !items.isEmpty else { return }
         let withXMP = exportIncludeXMP
         isExporting = true
         exportProgress = 0
-        Task {
-            let fm = FileManager.default
-            var used = Set<String>()
-            var copied = 0
-            var xmpCopied = 0
-            var failed = 0
-            let total = items.count
-            for (idx, item) in items.enumerated() {
-                let src = URL(fileURLWithPath: item.path)
-                let base = src.deletingPathExtension().lastPathComponent
-                let name = Self.availableName(base: base, ext: src.pathExtension, used: &used, destDir: destDir)
-                used.insert(name)
-                let ok = await Task.detached(priority: .userInitiated) {
-                    Self.copyFile(src, to: destDir.appendingPathComponent(name))
-                }.value
-                if ok {
-                    copied += 1
-                } else {
-                    failed += 1
+        Task { @MainActor in
+            let jobs = await Task.detached(priority: .userInitiated) { () -> (photos: [(URL, URL)], xmps: [(URL, URL)]) in
+                var used = Set<String>()
+                var photos: [(URL, URL)] = []
+                var xmps: [(URL, URL)] = []
+                for item in items {
+                    let src = URL(fileURLWithPath: item.path)
+                    let base = src.deletingPathExtension().lastPathComponent
+                    let name = Self.availableName(base: base, ext: src.pathExtension, used: &used, destDir: destDir)
+                    used.insert(name)
+                    photos.append((src, destDir.appendingPathComponent(name)))
+                    if withXMP, let srcXmp = XMP.existingSidecarURL(for: src) {
+                        // 旁挂跟目标照片同名（基础标准 .xmp）；照片若加了 _1 后缀，旁挂同步加
+                        let destBase = (name as NSString).deletingPathExtension
+                        let xn = Self.availableName(base: destBase, ext: "xmp", used: &used, destDir: destDir)
+                        used.insert(xn)
+                        xmps.append((srcXmp, destDir.appendingPathComponent(xn)))
+                    }
                 }
-                if withXMP, let srcXmp = XMP.existingSidecarURL(for: src) {
-                    // 旁挂跟目标照片同名（基础标准 .xmp）；照片若加了 _1 后缀，旁挂同步加
-                    let destBase = (name as NSString).deletingPathExtension
-                    let xn = Self.availableName(base: destBase, ext: "xmp", used: &used, destDir: destDir)
-                    used.insert(xn)
-                    let ok2 = await Task.detached(priority: .userInitiated) {
-                        Self.copyFile(srcXmp, to: destDir.appendingPathComponent(xn))
-                    }.value
-                    if ok2 { xmpCopied += 1 }
+                return (photos, xmps)
+            }.value
+            var copied = 0, failed = 0, xmpCopied = 0
+            let total = jobs.photos.count
+            await withTaskGroup(of: Bool.self) { group in
+                var i = 0
+                for _ in 0..<min(4, total) {
+                    let (s, d) = jobs.photos[i]; i += 1
+                    group.addTask { Self.copyFile(s, to: d) }
                 }
-                exportProgress = Double(idx + 1) / Double(total)
+                while let ok = await group.next() {
+                    if ok { copied += 1 } else { failed += 1 }
+                    exportProgress = Double(copied + failed) / Double(total)
+                    if i < total {
+                        let (s, d) = jobs.photos[i]; i += 1
+                        group.addTask { Self.copyFile(s, to: d) }
+                    }
+                }
+            }
+            for (s, d) in jobs.xmps {
+                if await Task.detached(priority: .userInitiated, operation: { Self.copyFile(s, to: d) }).value {
+                    xmpCopied += 1
+                }
             }
             isExporting = false
             exportProgress = nil
@@ -652,37 +700,41 @@ final class LibraryStore: ObservableObject {
         }
         switch last {
         case .metadata(let changes):
-            let embed = embedJpegXmp
+            var copy = photos
             for c in changes {
-                if let idx = index(of: c.new.path) {
-                    photos[idx] = c.old
-                }
-                let rating = Self.xmpRating(c.old)
-                let label = c.old.label.xmpValue
-                guard rating != Self.xmpRating(c.new) || label != c.new.label.xmpValue else { continue }
-                let url = URL(fileURLWithPath: c.old.path)
-                xmpQueue.async {
-                    try? XMP.writeMetadata(to: url, rating: rating, label: label, embedJpeg: embed)
+                if let idx = indexByPath[c.new.path] {
+                    copy[idx] = c.old
                 }
             }
+            photos = copy
+            for c in changes { writeXmpIfChanged(c.old, relativeTo: c.new, reportErrors: false) }
             saveDB()
             toast = changes.count > 1 ? "已撤销 \(changes.count) 张的打标" : "已撤销打标"
         case .trash(let items):
-            var restored = 0
-            for entry in items {
-                do {
-                    try FileManager.default.moveItem(at: entry.trashURL, to: URL(fileURLWithPath: entry.item.path))
-                    if let sc = entry.sidecar {
-                        try? FileManager.default.moveItem(at: sc, to: XMP.sidecarURL(for: URL(fileURLWithPath: entry.item.path)))
+            Task { @MainActor in
+                let restored = await Task.detached(priority: .userInitiated) { () -> (ok: Int, failed: [String]) in
+                    var ok = 0
+                    var failed: [String] = []
+                    for entry in items {
+                        do {
+                            try FileManager.default.moveItem(at: entry.trashURL, to: URL(fileURLWithPath: entry.item.path))
+                            if let sc = entry.sidecar {
+                                try? FileManager.default.moveItem(at: sc, to: XMP.sidecarURL(for: URL(fileURLWithPath: entry.item.path)))
+                            }
+                            ok += 1
+                        } catch {
+                            failed.append(entry.item.fileName)
+                        }
                     }
-                    restored += 1
-                } catch {
-                    errorMessage = "恢复失败：\(entry.item.fileName) — \(error.localizedDescription)"
+                    return (ok, failed)
+                }.value
+                photos.append(contentsOf: items.map { $0.item })
+                saveDB()
+                if let first = restored.failed.first {
+                    errorMessage = "恢复失败：\(first)"
                 }
+                toast = "已恢复 \(restored.ok) 张"
             }
-            photos.append(contentsOf: items.map { $0.item })
-            saveDB()
-            toast = "已恢复 \(restored) 张"
         }
     }
 
@@ -704,7 +756,10 @@ final class LibraryStore: ObservableObject {
                 return
             }
             let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-            let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
+            // PNG 编码放后台，避免多兆像素在主线程停顿
+            let png = await Task.detached(priority: .userInitiated) {
+                NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
+            }.value
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.writeObjects([img])
@@ -718,7 +773,7 @@ final class LibraryStore: ObservableObject {
     func moveSelection(by delta: Int) {
         let list = filteredPhotos
         guard !list.isEmpty else { return }
-        let idx = list.firstIndex { $0.path == selection } ?? (delta > 0 ? -1 : 0)
+        let idx = selection.flatMap { filteredIndexByPath[$0] } ?? (delta > 0 ? -1 : 0)
         let newIdx = max(0, min(list.count - 1, idx + delta))
         selection = list[newIdx].path
         selectionAnchor = selection
@@ -747,8 +802,13 @@ final class LibraryStore: ObservableObject {
     var singleFitSize: CGSize = .zero
     var singleScreenScale: CGFloat = 2
 
+    /// zoom 取值范围单一归属
+    static func clampedZoom(_ z: CGFloat) -> CGFloat {
+        min(16, max(0.25, z))
+    }
+
     func zoomBy(_ factor: CGFloat) {
-        singleZoom = min(16, max(0.25, singleZoom * factor))
+        singleZoom = Self.clampedZoom(singleZoom * factor)
     }
 
     func zoomFit() { singleZoom = 1 }
@@ -761,7 +821,7 @@ final class LibraryStore: ObservableObject {
         let box = CGSize(width: singleFitSize.width - 32, height: singleFitSize.height - 32)
         let fit = Self.aspectFit(CGSize(width: CGFloat(item.width), height: CGFloat(item.height)), in: box)
         guard fit.width > 1 else { return }
-        singleZoom = min(16, max(0.25, (CGFloat(item.width) / singleScreenScale) / fit.width))
+        singleZoom = Self.clampedZoom((CGFloat(item.width) / singleScreenScale) / fit.width)
     }
 
     static func aspectFit(_ img: CGSize, in box: CGSize) -> CGSize {
@@ -773,7 +833,7 @@ final class LibraryStore: ObservableObject {
     // MARK: - 数据库
 
     private func index(of path: String) -> Int? {
-        photos.firstIndex { $0.path == path }
+        indexByPath[path]
     }
 
     /// 防抖落盘：连按时只写最后一次；编码+写盘在后台线程，不阻塞按键
@@ -792,16 +852,32 @@ final class LibraryStore: ObservableObject {
         let snapshot = photos
         let url = dbURL
         await Task.detached(priority: .utility) {
-            if let d = try? JSONEncoder().encode(snapshot) {
-                try? d.write(to: url, options: .atomic)
-            }
+            Self.persist(snapshot, to: url)
         }.value
     }
 
-    private func loadDB() {
-        guard let d = try? Data(contentsOf: dbURL),
-              let arr = try? JSONDecoder().decode([PhotoItem].self, from: d)
-        else { return }
-        photos = arr
+    /// 解码放后台：大 JSON 不阻塞首帧
+    private func loadDB() async {
+        let url = dbURL
+        let arr = await Task.detached(priority: .userInitiated) { () -> [PhotoItem]? in
+            guard let d = try? Data(contentsOf: url) else { return nil }
+            return try? JSONDecoder().decode([PhotoItem].self, from: d)
+        }.value
+        if let arr { photos = arr }
+    }
+
+    // MARK: - 添加文件夹
+
+    /// 目录选择面板单一归属：菜单 ⌘O 与工具栏按钮共用
+    func promptAddFolders() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.message = "选择一个或多个照片文件夹（支持 RAW 与 JPEG 等）"
+        panel.prompt = "添加"
+        if panel.runModal() == .OK {
+            addFolders(urls: panel.urls)
+        }
     }
 }

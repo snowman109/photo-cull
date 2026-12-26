@@ -3,7 +3,7 @@ import ImageIO
 
 /// 用系统 ImageIO 读取照片的拍摄日期与像素尺寸（原生支持 CR3/NEF/ARW/RAF/DNG 等 RAW 与 JPEG/HEIC）
 public enum PhotoMetadata {
-    public static let exifDateFormatter: DateFormatter = {
+    static let exifDateFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy:MM:dd HH:mm:ss"
@@ -11,7 +11,7 @@ public enum PhotoMetadata {
         return f
     }()
 
-    public static let supportedExtensions: Set<String> = [
+    static let supportedExtensions: Set<String> = [
         "jpg", "jpeg", "tif", "tiff", "png", "heic", "heif", "bmp", "gif",
         "cr3", "cr2", "nef", "nrw", "arw", "raf", "dng", "orf", "rw2",
         "pef", "srw", "x3f", "3fr", "iiq", "erf", "mef", "mrw", "rwk",
@@ -42,15 +42,4 @@ public enum PhotoMetadata {
         return (date, w, h)
     }
 
-    /// 拍摄日期：EXIF DateTimeOriginal → DateTimeDigitized → 文件修改时间
-    public static func captureDate(for url: URL) -> Date? {
-        readInfo(for: url).date
-    }
-
-    /// 像素尺寸
-    public static func pixelSize(for url: URL) -> (Int, Int)? {
-        let info = readInfo(for: url)
-        guard info.width > 0, info.height > 0 else { return nil }
-        return (info.width, info.height)
-    }
 }

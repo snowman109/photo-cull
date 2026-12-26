@@ -13,6 +13,8 @@ final class ImageCache: @unchecked Sendable {
     /// path → 最近一次清晰档缓存 key（NSCache 线程安全，当索引用）
     private let qualityIndex = NSCache<NSString, NSString>()
     private let gate = LoadGate(limit: 4)
+    /// 屏幕倍率会话内不变：缓存，避免每个缩略图请求跳主线程
+    private let screenScale: CGFloat = NSScreen.main?.backingScaleFactor ?? 2
 
     init() {
         // 481 张缩略图约 290MB；96MB 会淘汰导致回网格重新加载
@@ -25,14 +27,19 @@ final class ImageCache: @unchecked Sendable {
         let key = "t:\(url.path):\(Int(size))" as NSString
         if let img = thumbs.object(forKey: key) { return img }
         await gate.acquire()
+        // 滚过的 cell 任务已取消：不再占用解码闸门做无用功
+        if Task.isCancelled {
+            await gate.release()
+            return nil
+        }
         var img: NSImage?
-        let scale = await MainActor.run { NSScreen.main?.backingScaleFactor ?? 2 }
-        if let ql = await quickLookThumb(url: url, size: NSSize(width: size, height: size), scale: scale) {
+        if let ql = await quickLookThumb(url: url, size: NSSize(width: size, height: size), scale: screenScale) {
             img = ql
         } else if let cg = await decode(url: url, maxPixel: Int(size * 2), always: false) {
             img = NSImage(cgImage: cg, size: .zero)
         }
         await gate.release()
+        if Task.isCancelled { return nil }
         if let img {
             let cost = (img.representations.first as? NSBitmapImageRep).map { $0.bytesPerRow * $0.pixelsHigh } ?? 0
             thumbs.setObject(img, forKey: key, cost: cost)
@@ -135,7 +142,8 @@ private actor LoadGate {
         if waiters.isEmpty {
             running -= 1
         } else {
-            waiters.removeFirst().resume()
+            // LIFO：优先放行最新请求（当前可见 cell），滚过的旧请求靠取消检查淘汰
+            waiters.removeLast().resume()
         }
     }
 }

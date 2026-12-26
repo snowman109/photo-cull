@@ -75,14 +75,37 @@ struct ContentView: View {
         } message: {
             Text(store.errorMessage ?? "")
         }
-        .onChange(of: store.errorMessage) { _, newValue in
-            if newValue != nil {
-                Task {
-                    try? await Task.sleep(for: .seconds(6))
-                    store.errorMessage = nil
-                }
+        .autoDismiss($store.errorMessage, after: 6)
+    }
+}
+
+/// 光标位置盒：引用类型，写入不产生 SwiftUI  invalidation
+private final class MouseBox {
+    var point: CGPoint?
+}
+
+/// transient 消息统一自动消失：可取消计时，新消息取消旧计时（不会误清新消息）
+struct AutoDismiss: ViewModifier {
+    @Binding var value: String?
+    let seconds: Double
+    @State private var task: Task<Void, Never>?
+
+    func body(content: Content) -> some View {
+        content.onChange(of: value) { _, new in
+            task?.cancel()
+            guard new != nil else { return }
+            task = Task {
+                try? await Task.sleep(for: .seconds(seconds))
+                guard !Task.isCancelled else { return }
+                value = nil
             }
         }
+    }
+}
+
+extension View {
+    func autoDismiss(_ value: Binding<String?>, after seconds: Double) -> some View {
+        modifier(AutoDismiss(value: value, seconds: seconds))
     }
 }
 
@@ -137,33 +160,24 @@ enum KeyRouter {
             return false
         }
         let mods = event.modifierFlags
+        let plainCmd = mods.contains(.command) && !mods.contains(.shift) && !mods.contains(.option)
         if mods.contains(.command) {
-            // ⌘Z 撤销（确定性接管，避免与菜单/系统冲突）
-            if !mods.contains(.shift) && !mods.contains(.option),
-               event.charactersIgnoringModifiers?.lowercased() == "z" {
-                store.undo()
-                return true
-            }
-            // ⌘A 全选当前筛选结果
-            if !mods.contains(.shift) && !mods.contains(.option),
-               event.charactersIgnoringModifiers?.lowercased() == "a" {
-                store.selectAllFiltered()
-                return true
-            }
-            // ⌘C 复制当前照片预览图到剪贴板（文本框编辑时前面已豁免）
-            if !mods.contains(.shift) && !mods.contains(.option),
-               event.charactersIgnoringModifiers?.lowercased() == "c" {
-                store.copyPreviewToClipboard()
-                return true
-            }
-            // 单张视图缩放（PS 同款键位）
-            if store.viewMode == .single, !mods.contains(.shift), !mods.contains(.option) {
+            if plainCmd {
                 switch event.charactersIgnoringModifiers?.lowercased() {
-                case "+", "=": store.zoomBy(1.25); return true
-                case "-", "_": store.zoomBy(1 / 1.25); return true
-                case "0": store.zoomFit(); return true
-                case "1": store.zoomActual(); return true
+                case "z": store.undo(); return true // 确定性接管，避免与菜单/系统冲突
+                case "a": store.selectAllFiltered(); return true
+                case "c": store.copyPreviewToClipboard(); return true // 文本框编辑时前面已豁免
                 default: break
+                }
+                // 单张视图缩放（PS 同款键位）
+                if store.viewMode == .single {
+                    switch event.charactersIgnoringModifiers?.lowercased() {
+                    case "+", "=": store.zoomBy(1.25); return true
+                    case "-", "_": store.zoomBy(1 / 1.25); return true
+                    case "0": store.zoomFit(); return true
+                    case "1": store.zoomActual(); return true
+                    default: break
+                    }
                 }
             }
             return false
@@ -186,7 +200,7 @@ enum KeyRouter {
             case "9": store.toggleLabelOnTargets(.blue); return true
             case "l": store.chromeHidden.toggle(); return true
             case "g":
-                store.viewMode = (store.viewMode == .grid) ? .single : .grid
+                store.toggleViewModeForSelection()
                 return true
             case "j": store.moveSelection(by: -1); return true
             case "k": store.moveSelection(by: 1); return true
@@ -227,15 +241,24 @@ enum KeyRouter {
 
 // MARK: - 网格视图
 
+/// 网格布局常量单一归属：GridItem 与 ↑/↓ 列数估算共用，调单元格尺寸不会悄悄弄坏行跳
+enum GridLayout {
+    static let minCell: CGFloat = 132
+    static let maxCell: CGFloat = 220
+    static let spacing: CGFloat = 8
+    static let padding: CGFloat = 10
+}
+
 struct GridView: View {
     @EnvironmentObject var store: LibraryStore
-    private let columns = [GridItem(.adaptive(minimum: 132, maximum: 220), spacing: 8)]
+    @State private var lastSelection: String?
+    private let columns = [GridItem(.adaptive(minimum: GridLayout.minCell, maximum: GridLayout.maxCell), spacing: GridLayout.spacing)]
 
     var body: some View {
         GeometryReader { geo in
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVGrid(columns: columns, spacing: 8) {
+                LazyVGrid(columns: columns, spacing: GridLayout.spacing) {
                     ForEach(store.filteredPhotos) { item in
                         ThumbCell(
                             item: item,
@@ -246,21 +269,21 @@ struct GridView: View {
                             .simultaneousGesture(TapGesture().onEnded { store.clickSelect(item.path) })
                     }
                 }
-                .padding(10)
+                .padding(GridLayout.padding)
             }
             // 网格可见时选中项变化 → 最小滚动保持可见；隐藏时不滚（保留用户离开时的位置）
             .onChange(of: store.selection) { _, sel in
                 guard store.viewMode == .grid else { return }
-                store.gridLastSelection = sel
+                lastSelection = sel
                 if let sel { proxy.scrollTo(sel, anchor: nil) }
             }
             // 回网格：仅当单张里换过照片才居中定位一次，否则原滚动位置不动
             .onChange(of: store.viewMode) { _, mode in
                 guard mode == .grid else { return }
-                if let sel = store.selection, sel != store.gridLastSelection {
+                if let sel = store.selection, sel != lastSelection {
                     proxy.scrollTo(sel, anchor: .center)
                 }
-                store.gridLastSelection = store.selection
+                lastSelection = store.selection
             }
             .overlay {
             if store.filteredPhotos.isEmpty {
@@ -294,13 +317,13 @@ struct GridView: View {
         }
     }
 
-    /// 与 GridItem.adaptive(minimum:132, maximum:220, spacing:8) 同规则估算列数
+    /// 与 GridItem.adaptive 同规则估算列数（常量见 GridLayout）
     private func updateColumns(_ width: CGFloat) {
-        let w = width - 20
+        let w = width - GridLayout.padding * 2
         guard w > 0 else { return }
-        var count = max(1, Int((w + 8) / (132 + 8)))
-        if (w - 8 * CGFloat(count - 1)) / CGFloat(count) > 220 {
-            count = max(1, Int((w + 8) / (220 + 8)))
+        var count = max(1, Int((w + GridLayout.spacing) / (GridLayout.minCell + GridLayout.spacing)))
+        if (w - GridLayout.spacing * CGFloat(count - 1)) / CGFloat(count) > GridLayout.maxCell {
+            count = max(1, Int((w + GridLayout.spacing) / (GridLayout.maxCell + GridLayout.spacing)))
         }
         store.gridColumns = count
     }
@@ -438,7 +461,8 @@ struct SingleView: View {
     @State private var image: CGImage?
     @State private var hiRes: CGImage?
     @State private var pan: CGSize = .zero
-    @State private var mouse: CGPoint?
+    /// 光标位置放非观察盒：hover 高频写入不触发视图重求值（只在 zoom/手势时读取）
+    @State private var mouseBox = MouseBox()
     @State private var geoSize: CGSize = .zero
     @GestureState private var pinch: CGFloat = 1
     @GestureState private var drag: CGSize = .zero
@@ -530,7 +554,7 @@ struct SingleView: View {
             .onAppear { publishFit(geo.size) }
             .onChange(of: geo.size) { _, s in publishFit(s) }
             .onContinuousHover { phase in
-                if case .active(let p) = phase { mouse = p } else { mouse = nil }
+                if case .active(let p) = phase { mouseBox.point = p } else { mouseBox.point = nil }
             }
         }
         .task(id: store.selection) {
@@ -565,7 +589,7 @@ struct SingleView: View {
 
     /// 光标相对视图中心的偏移；光标不在视图内时退回中心缩放
     private var anchorVector: CGSize {
-        guard let mouse, geoSize.width > 0 else { return .zero }
+        guard let mouse = mouseBox.point, geoSize.width > 0 else { return .zero }
         return CGSize(width: mouse.x - geoSize.width / 2, height: mouse.y - geoSize.height / 2)
     }
 
@@ -650,7 +674,7 @@ struct SingleView: View {
         let c = CGSize(width: rect.midX - geo.width / 2, height: rect.midY - geo.height / 2)
         let m = CGSize(width: (c.width - pan.width) / z, height: (c.height - pan.height) / z)
         let factor = min(geo.width / rect.width, geo.height / rect.height)
-        let newZ = min(16, max(0.25, z * factor))
+        let newZ = LibraryStore.clampedZoom(z * factor)
         store.suppressZoomAnchor = true
         pan = clamped(CGSize(width: -m.width * newZ, height: -m.height * newZ), fit: fit, geo: geo, zoom: newZ)
         store.singleZoom = newZ
